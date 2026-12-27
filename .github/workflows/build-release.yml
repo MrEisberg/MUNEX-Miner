@@ -33,8 +33,8 @@ jobs:
           path: dist/munex-miner.jar
           if-no-files-found: error
 
-  build-windows-exe:
-    name: Windows EXE (jpackage)
+  build-windows-portable:
+    name: Windows portable (jpackage app-image)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,13 +45,7 @@ jobs:
           cache: maven
       - name: Build JAR
         run: mvn -B -DskipTests package
-      - name: Ensure WiX Toolset (jpackage exe requirement)
-        shell: pwsh
-        run: |
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset -y --no-progress
-          }
-      - name: Package Windows exe
+      - name: Package portable Windows app
         shell: pwsh
         run: |
           $version = "1.0.0"
@@ -60,7 +54,7 @@ jobs:
           }
           New-Item -ItemType Directory -Force stage, dist | Out-Null
           Copy-Item target/munex-miner.jar stage/
-          jpackage --type exe `
+          jpackage --type app-image `
             --name munex-miner `
             --input stage `
             --main-jar munex-miner.jar `
@@ -69,19 +63,19 @@ jobs:
             --vendor "MrEisberg" `
             --description "Munex Java 21 PC Miner" `
             --win-console `
-            --win-dir-chooser `
             --dest dist
+          Compress-Archive -Path dist/munex-miner -DestinationPath dist/munex-miner-windows-x64.zip
           Get-ChildItem dist
       - uses: actions/upload-artifact@v4
         with:
-          name: munex-miner-windows-exe
-          path: dist/*.exe
+          name: munex-miner-windows-portable
+          path: dist/munex-miner-windows-x64.zip
           if-no-files-found: error
 
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-jar, build-windows-exe]
+    needs: [build-jar, build-windows-portable]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,7 +86,7 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: artifacts
-        run: sha256sum munex-miner.jar *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: sha256sum munex-miner.jar munex-miner-windows-x64.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,4 +95,4 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "MUNEX-Miner ${GITHUB_REF_NAME}" \
             --generate-notes \
-            artifacts/munex-miner.jar artifacts/*.exe artifacts/SHA256SUMS.txt
+            artifacts/munex-miner.jar artifacts/munex-miner-windows-x64.zip artifacts/SHA256SUMS.txt
