@@ -303,6 +303,11 @@ public final class Main {
                   --generate              Generate a new wallet and exit
                   --no-save               With --generate, do not write wallet.json
                   --no-local-gen          Disable R63 local maze generation
+                  --web-port <port>       Enable web dashboard on this port (off by default)
+                  --web-bind <addr>       Dashboard bind address (default: 0.0.0.0 — use 127.0.0.1!)
+                  --node-health-url <url> Local node health URL for dashboard (default: http://127.0.0.1:8085/health)
+                  --node-db <path>        Local node microcore.db for dashboard Block Explorer
+                  --quiet                 Suppress per-move log lines
                 """);
     }
 
