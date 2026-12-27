@@ -80,7 +80,7 @@ jobs:
 
   release:
     name: GitHub Release
-    if: startsWith(github.ref, "refs/tags/v")
+    if: startsWith(github.ref, efs/tags/v)
     needs: [build-jar, build-windows-exe]
     runs-on: ubuntu-latest
     permissions:
