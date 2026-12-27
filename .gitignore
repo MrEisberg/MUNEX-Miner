@@ -1,0 +1,12 @@
+target/
+*.class
+*.log
+wallet.json
+miner_settings.json
+*.key
+.idea/
+*.iml
+.vscode/
+
+# Internal infra evaluation (vault is SSOT, contains homelab topology)
+MUNEX_NODE_EVALUATION.md
