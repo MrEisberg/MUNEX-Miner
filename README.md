@@ -32,3 +32,13 @@ java -jar target/munex-miner.jar \
 # Or load node list from a file (one host/URL per line)
 java -jar target/munex-miner.jar --nodes-file nodes.txt
 ```
+
+## Downloads (GitHub Releases)
+
+Tagged releases publish, built in CI from this source:
+
+- `munex-miner.jar` — portable fat JAR, needs Java 21+: `java -jar munex-miner.jar --help`
+- `munex-miner-*.exe` — Windows installer with bundled runtime (no Java install needed). It is unsigned, so Windows SmartScreen may warn on first run; verify the checksum first.
+- `SHA256SUMS.txt` — verify downloads with `sha256sum -c SHA256SUMS.txt` (Linux/macOS) or `Get-FileHash` (PowerShell).
+
+Your wallet stays local: the miner generates/loads `wallet.json` (chmod 600) on your machine and never uploads it. Keep it secret and backed up.
