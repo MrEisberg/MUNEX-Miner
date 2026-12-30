@@ -182,7 +182,7 @@ public final class Maze {
     public void copyKnownFrom(Maze other) {
         if (other != null && other.size == size) {
             other.knownWalls.stream().forEach(idx -> {
-                if (!knownWalls.get(idx)) {
+                if (idx < walls.length && !knownWalls.get(idx)) {
                     knownWalls.set(idx);
                     walls[idx] = true;
                     mutationVersion++;
