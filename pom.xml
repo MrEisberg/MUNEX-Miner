@@ -6,7 +6,7 @@
 
     <groupId>io.munex</groupId>
     <artifactId>munex-miner</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.1</version>
     <packaging>jar</packaging>
     <name>Munex Java 21 PC Miner</name>
     <description>High-performance Java 21 Munex PoG MOVEV1/V2 miner with exact-ghost lookahead, local R63 maze generation, and adaptive pacing</description>
