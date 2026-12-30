@@ -252,6 +252,14 @@ public final class MinerSession {
                     sendNextMove();
                 }
             }
+        } catch (Exception e) {
+            StringBuilder sb = new StringBuilder();
+            for (StackTraceElement el : e.getStackTrace()) {
+                sb.append(el).append(" <- ");
+                if (sb.length() > 400) break;
+            }
+            AnsiLog.err("[%s] session crash %s: %s", shortTag, e, sb);
+            throw e;
         } finally {
             publishSnapshot("reconnecting");
             scheduler.shutdownNow();

@@ -195,7 +195,7 @@ public final class Main {
                 new MinerSession(targetNode, workerKey, workerMazeKey, opts, dashboard).run();
             } catch (Exception e) {
                 String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                AnsiLog.err("[%s] session ended (%s): %s", shortTag(workerKey.minerId()), targetNode, msg);
+                AnsiLog.err("[%s] session ended (%s): %s at %s", shortTag(workerKey.minerId()), targetNode, msg, e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "?");
                 AnsiLog.warn("[%s] reconnecting to %s in 3s…", shortTag(workerKey.minerId()), targetNode);
             }
             sleepQuiet(3000L);
@@ -213,7 +213,7 @@ public final class Main {
                 new MinerSession(target, workerKey, workerMazeKey, opts, dashboard).run();
             } catch (Exception e) {
                 String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                AnsiLog.err("[%s] session ended (%s): %s", shortTag(workerKey.minerId()), target, msg);
+                AnsiLog.err("[%s] session ended (%s): %s at %s", shortTag(workerKey.minerId()), target, msg, e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "?");
                 AnsiLog.warn("[%s] reconnecting in 3s…", shortTag(workerKey.minerId()));
             }
             idx++;

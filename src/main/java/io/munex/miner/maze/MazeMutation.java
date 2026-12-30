@@ -156,6 +156,12 @@ public final class MazeMutation {
     }
 
     private static boolean bfsReachable(boolean[] walls, int size, int startIdx, int goalIdx) {
+        // Stale epoch state (ghost shrink) can carry a start pos from a
+        // larger maze; treat as reachable so closures revert instead of
+        // crashing the session.
+        if (startIdx < 0 || startIdx >= walls.length || goalIdx < 0 || goalIdx >= walls.length) {
+            return true;
+        }
         if (startIdx == goalIdx) {
             return true;
         }
