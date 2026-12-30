@@ -363,7 +363,7 @@ public final class MinerSession {
         sendJson(resp);
     }
 
-    private void handleMazeInit(JsonNode msg) throws Exception {
+    void handleMazeInit(JsonNode msg) throws Exception {
         boolean inFlight = busy;
         long savedNonce = moveNonce;
         int newSize = msg.path("size").asInt(size);
@@ -408,13 +408,15 @@ public final class MinerSession {
                 size, current, goal, ghost != null ? ghost : "none", growthCount, blockId);
     }
 
-    private void handleMazeState(JsonNode msg) {
+    void handleMazeState(JsonNode msg) {
         awaitingSync = false;
-        if (maze == null && !msg.has("maze") && !msg.has("seed_hex")) return;
+        JsonNode rawState = msg.get("state");
+        boolean hasMazePayload = msg.has("maze") || msg.has("seed_hex")
+                || (rawState != null && rawState.isObject() && (rawState.has("maze") || rawState.has("seed_hex")));
+        if (maze == null && !hasMazePayload) return;
         boolean inFlight = busy;
         long savedNonce = moveNonce;
 
-        JsonNode rawState = msg.get("state");
         applyMazeFields(msg);
         if (rawState != null && rawState.isObject()) {
             applyStateObject(rawState);
@@ -430,10 +432,11 @@ public final class MinerSession {
                 current, goal, ghost != null ? ghost : "none", moveNonce, size);
     }
 
-    private void handleMoveAck(JsonNode msg) throws Exception {
-        JsonNode stNode = msg.get("state");
-        boolean isCatchAck = stNode != null && stNode.path("caught").asBoolean(false);
-        if (!isCatchAck) {
+    void handleMoveAck(JsonNode msg) throws Exception {
+        JsonNode st = msg.get("state");
+        boolean success = msg.path("success").asBoolean(false);
+        boolean rawCaught = st != null && st.path("caught").asBoolean(false);
+        if (success && !rawCaught) {
             applyMazeFields(msg);
         }
         long now = System.currentTimeMillis();
@@ -441,7 +444,6 @@ public final class MinerSession {
         lastMoveAtMs = now;
         attempts++;
 
-        boolean success = msg.path("success").asBoolean(false);
         String share = "reject";
         if (success) {
             share = "accept";
@@ -450,32 +452,43 @@ public final class MinerSession {
             pacer.noteCleanMove();
             noteAcceptedM();
 
-            JsonNode st = msg.get("state");
-            boolean caught = st != null && st.path("caught").asBoolean(false);
-            boolean ghostCaught = st != null && (st.path("shrink").asBoolean(false) || st.path("ghost_caught").asBoolean(false));
-            if (caught) {
-                share = "goal";
-                goalsReached++;
-                if (st.has("growthcount")) growthCount = st.path("growthcount").asLong(growthCount);
-                if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
-                int newSize = msg.path("size").asInt(st.path("size").asInt(size));
+            int prevSize = this.size;
+            long prevGrowthCount = this.growthCount;
+            int ackSize = msg.path("size").asInt(
+                    st != null ? st.path("newsize").asInt(st.path("size").asInt(prevSize)) : prevSize);
+            boolean ghostFlag = st != null
+                    && (st.path("shrink").asBoolean(false) || st.path("ghost_caught").asBoolean(false));
+            // node.py sets state.caught=True for both goal growth and inline ghost catch;
+            // goal catch always carries newsize/new_growthcount (or increases size).
+            boolean isGoalCatch = rawCaught && !ghostFlag && (
+                    (st != null && (st.has("newsize") || st.has("new_growthcount")))
+                    || ackSize > prevSize
+            );
+            boolean isGhostCatch = ghostFlag || (rawCaught && !isGoalCatch);
+
+            if (rawCaught) {
+                int newSize = ackSize;
                 String newRoot = msg.path("maze_root").asText(null);
-                Maze grown = resolveMaze(msg, newSize, newRoot, "catch");
-                if (grown != null) {
-                    maze = grown;
+                if (newRoot == null || newRoot.isBlank()) newRoot = msg.path("mazeroot").asText(null);
+                Maze nextMaze = resolveMaze(msg, newSize, newRoot, isGoalCatch ? "catch" : "ghost_shrink");
+                if (nextMaze != null) {
+                    maze = nextMaze;
                     mazeRoot = newRoot;
-                    size = grown.size();
+                    size = nextMaze.size();
+                    planner.clearCache();
+                } else if (newSize > 0 && newSize != size) {
+                    size = newSize;
                     planner.clearCache();
                 }
-                // On catch, never let st.position (old goal cell) overwrite the new maze's spawn/goal
+                // On catch/shrink, never let st.position (old cell) overwrite the new maze's spawn/goal
                 Point3 newStart = Point3.fromJson(msg.get("start"));
-                if (newStart == null) newStart = Point3.fromJson(st.get("newspawn"));
+                if (newStart == null && st != null) newStart = Point3.fromJson(st.get("newspawn"));
                 if (newStart != null) current = newStart;
                 Point3 newGoal = Point3.fromJson(msg.get("goal"));
-                if (newGoal == null) newGoal = Point3.fromJson(st.get("newgoal"));
+                if (newGoal == null && st != null) newGoal = Point3.fromJson(st.get("newgoal"));
                 if (newGoal != null) goal = newGoal;
                 Point3 newGhost = Point3.fromJson(msg.get("ghost"));
-                if (newGhost == null) newGhost = Point3.fromJson(st.get("ghost"));
+                if (newGhost == null && st != null) newGhost = Point3.fromJson(st.get("ghost"));
                 // Deterministic ghost spawn fallback matching consensus.py:465
                 if (newGhost == null && size > 5 && current != null) {
                     newGhost = (current.x() == 0 && current.y() == 0 && current.z() == 0)
@@ -485,76 +498,109 @@ public final class MinerSession {
                 ghost = size > 5 ? newGhost : null;
                 if (maze != null) {
                     maze.applySealed(msg.get("sealed_walls"));
-                    maze.applyOpened(st.get("opened_walls"));
+                    if (st != null) maze.applyOpened(st.get("opened_walls"));
                 }
                 mutState = null;
                 frozenMaze = null;
                 frozenKey = null;
-                // New maze = new seed. resolveMaze above stored it only if
-                // the ack carried seed_hex/seed; if it fell back to the
-                // wire maze, seedHex still holds the OLD maze's seed and
-                // the frozen maze would be derived from the wrong key.
-                // Drop it and resync so the node re-attests the new seed.
+                untrustedFrozenKey = null;
+
                 String ackSeed = msg.path("seed_hex").asText("");
                 if (ackSeed.isBlank()) ackSeed = msg.path("seed").asText("");
-                if ((ackSeed.isBlank() || ackSeed.length() != 64) && seedHex != null) {
-                    // Derive locally, exactly as node _compute_new_maze_params:
-                    // entropy = keccak(direction || movenonce u64be)
-                    // newseed = keccak("MCXPOGGROWTHV1" || oldseed || entropy
-                    //                  || minerid || (growthcount) u64be)
-                    // ack growthcount is the OLD row value; node binds old+1.
-                    try {
-                        byte[] dirBytes = lastDir.getBytes(StandardCharsets.US_ASCII);
-                        byte[] entIn = new byte[dirBytes.length + 8];
-                        System.arraycopy(dirBytes, 0, entIn, 0, dirBytes.length);
-                        long mn = moveNonce;
-                        for (int i = 7; i >= 0; i--) { entIn[dirBytes.length + i] = (byte) mn; mn >>>= 8; }
-                        byte[] entropy = MinerKey.keccak256(entIn);
-                        byte[] minerIdBytes = key.minerId().getBytes(StandardCharsets.UTF_8);
-                        byte[] seedIn = new byte[14 + 32 + 32 + minerIdBytes.length + 8];
-                        System.arraycopy("MCXPOGGROWTHV1".getBytes(StandardCharsets.US_ASCII), 0, seedIn, 0, 14);
-                        System.arraycopy(HEX.parseHex(seedHex), 0, seedIn, 14, 32);
-                        System.arraycopy(entropy, 0, seedIn, 46, 32);
-                        System.arraycopy(minerIdBytes, 0, seedIn, 78, minerIdBytes.length);
-                        long gc = growthCount + 1;
-                        for (int i = 7; i >= 0; i--) { seedIn[seedIn.length - 8 + i] = (byte) gc; gc >>>= 8; }
-                        seedHex = HEX.formatHex(MinerKey.keccak256(seedIn));
-                        frozenKey = null;
-                    } catch (Exception e) {
+                if (ackSeed.isBlank() || ackSeed.length() != 64) {
+                    if (isGoalCatch && seedHex != null) {
+                        // Derive locally, exactly as node _compute_new_maze_params:
+                        // entropy = keccak(direction || movenonce u64be)
+                        // newseed = keccak("MCXPOGGROWTHV1" || oldseed || entropy
+                        //                  || minerid || (old_growthcount + 1) u64be)
+                        try {
+                            byte[] dirBytes = lastDir.getBytes(StandardCharsets.US_ASCII);
+                            byte[] entIn = new byte[dirBytes.length + 8];
+                            System.arraycopy(dirBytes, 0, entIn, 0, dirBytes.length);
+                            long mn = msg.path("movenonce").asLong(moveNonce);
+                            for (int i = 7; i >= 0; i--) { entIn[dirBytes.length + i] = (byte) mn; mn >>>= 8; }
+                            byte[] entropy = MinerKey.keccak256(entIn);
+                            byte[] minerIdBytes = key.minerId().getBytes(StandardCharsets.UTF_8);
+                            byte[] seedIn = new byte[14 + 32 + 32 + minerIdBytes.length + 8];
+                            System.arraycopy("MCXPOGGROWTHV1".getBytes(StandardCharsets.US_ASCII), 0, seedIn, 0, 14);
+                            System.arraycopy(HEX.parseHex(seedHex), 0, seedIn, 14, 32);
+                            System.arraycopy(entropy, 0, seedIn, 46, 32);
+                            System.arraycopy(minerIdBytes, 0, seedIn, 78, minerIdBytes.length);
+                            long gc = prevGrowthCount + 1;
+                            for (int i = 7; i >= 0; i--) { seedIn[seedIn.length - 8 + i] = (byte) gc; gc >>>= 8; }
+                            seedHex = HEX.formatHex(MinerKey.keccak256(seedIn));
+                            frozenKey = null;
+                        } catch (Exception e) {
+                            seedHex = null;
+                            requestStateSync();
+                        }
+                    } else {
                         seedHex = null;
                         requestStateSync();
                     }
                 }
-                // ack growthcount is the OLD row value; new_growthcount is
-                // the grown maze's. Frozen-maze key binds growthcount, so
-                // lagging here desyncs every epoch derivation.
-                if (st.has("new_growthcount")) growthCount = st.path("new_growthcount").asLong(growthCount);
+                if (st != null && st.has("growthcount")) growthCount = st.path("growthcount").asLong(growthCount);
+                if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
+                if (st != null && st.has("new_growthcount")) growthCount = st.path("new_growthcount").asLong(growthCount);
                 if (msg.has("new_growthcount")) growthCount = msg.path("new_growthcount").asLong(growthCount);
                 applyMutFields(msg);
-                AnsiLog.ok("goal reached!  goals=%d  new size=%d³  gc=%d  spawn=%s  goal=%s",
-                        goalsReached, size, growthCount, current, goal);
+                if (isGoalCatch) {
+                    share = "goal";
+                    goalsReached++;
+                    AnsiLog.ok("goal reached!  goals=%d  new size=%d³  gc=%d  spawn=%s  goal=%s",
+                            goalsReached, size, growthCount, current, goal);
+                } else {
+                    share = "ghost";
+                    AnsiLog.warn("caught by ghost — shrunk %d³ → %d³  spawn=%s  goal=%s",
+                            prevSize, size, current, goal);
+                }
             } else {
                 if (st != null && st.isObject()) {
                     applyStateObject(st);
                 }
-                if (ghostCaught) {
+                if (isGhostCatch) {
                     share = "ghost";
                     planner.clearCache();
                     AnsiLog.warn("caught by ghost — resyncing maze");
                     requestStateSync();
                 }
             }
+            if (msg.has("movenonce")) moveNonce = msg.path("movenonce").asLong(moveNonce);
+            if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
         } else {
-            // Rejected move was NOT accepted by node, so roll back our optimistic increment
-            if (!msg.has("movenonce") && moveNonce > 0) {
-                moveNonce--;
+            // Rejected move was NOT committed on the node. Top-level ack["movenonce"]
+            // is the rejected attempted nonce (node.py:50446); authoritative DB nonce
+            // lives in state["movenonce"] (on mut_epoch_mismatch / sig_fail_resync / OOB)
+            // or in the "expected N" error text.
+            applyMutFields(msg);
+            boolean nonceSynced = false;
+            if (st != null && st.isObject()) {
+                applyMutFields(st);
+                if (st.has("movenonce")) {
+                    moveNonce = st.path("movenonce").asLong(moveNonce);
+                    nonceSynced = true;
+                }
+                if (st.has("growthcount")) {
+                    growthCount = st.path("growthcount").asLong(growthCount);
+                }
+                Point3 stPos = Point3.fromJson(st.get("position"));
+                if (stPos != null) current = stPos;
+                Point3 stGoal = Point3.fromJson(st.get("goal"));
+                if (stGoal != null) goal = stGoal;
+                int stSize = st.path("size").asInt(size);
+                if (stSize > 0 && stSize != size) {
+                    requestStateSync();
+                }
             }
             rejectsInRow++;
             String errText = (msg.path("message").asText("") + " " + msg.path("error").asText("") + " " + msg.path("reason").asText("")).toLowerCase();
-            // Instant nonce recovery if node tells us "nonce mismatch: expected N, got M"
-            long expectedNonce = parseExpectedNonce(errText);
-            if (expectedNonce > 0) {
-                moveNonce = expectedNonce - 1;
+            if (!nonceSynced) {
+                long expectedNonce = parseExpectedNonce(errText);
+                if (expectedNonce > 0) {
+                    moveNonce = expectedNonce - 1;
+                } else if (moveNonce > 0) {
+                    moveNonce--;
+                }
             }
             boolean rateLimited = errText.contains("rate limit") || errText.contains("429");
             pacer.noteReject(rateLimited);
@@ -582,8 +628,6 @@ public final class MinerSession {
                     lastDir, lastMethod, moveNonce, paceSec, size, growthCount, balanceSubs, mRate());
         }
 
-        if (msg.has("movenonce")) moveNonce = msg.path("movenonce").asLong(moveNonce);
-        if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
         busy = false;
         publishSnapshot("mining");
     }
@@ -644,17 +688,87 @@ public final class MinerSession {
         sendJson(solveMsg);
     }
 
-    private void handleWallSolved(JsonNode msg) {
-        applyMazeFields(msg);
+    void handleWallSolved(JsonNode msg) {
         lastMoveAtMs = System.currentTimeMillis();
         if (msg.path("accepted").asBoolean(false)) {
             wallsSolved++;
+            int prevSize = this.size;
+            int respSize = msg.path("size").asInt(prevSize);
+            boolean sizeChanged = respSize > 0 && respSize != prevSize;
+            boolean hasMut = msg.has("mut_epoch");
+
+            applyMutFields(msg);
+            if (msg.has("movenonce")) moveNonce = msg.path("movenonce").asLong(moveNonce);
+            if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
             Point3 pos = Point3.fromJson(msg.get("position"));
             if (pos != null) current = pos;
+            Point3 gl = Point3.fromJson(msg.get("goal"));
+            if (gl != null) goal = gl;
+            if (msg.has("ghost")) {
+                ghost = respSize > 5 ? Point3.fromJson(msg.get("ghost")) : null;
+            }
             JsonNode st = msg.get("state");
             if (st != null && st.isObject()) applyStateObject(st);
+
+            // node.py:50747 sends the FROZEN epoch maze in wall_hit_solved (not the base maze),
+            // with no seed_hex or maze_root. Overwriting `this.maze` with it would double-mutate
+            // the maze on the next move and corrupt the base maze for all future epochs.
+            Maze wire = (msg.has("maze") && !msg.get("maze").isNull())
+                    ? Maze.fromWire(msg.get("maze"), respSize) : null;
+            if (sizeChanged) {
+                // Ghost caught us during the wall hit and shrank the maze; wall_hit_solved
+                // does not include seed_hex/maze_root. Hold the wire maze without seedHex
+                // (so effectiveMaze() won't re-mutate it) and resync base maze + seed.
+                size = respSize;
+                seedHex = null;
+                mazeRoot = null;
+                frozenMaze = null;
+                frozenKey = null;
+                untrustedFrozenKey = null;
+                if (wire != null) {
+                    maze = wire;
+                }
+                planner.clearCache();
+                requestStateSync();
+            } else if (hasMut || mutState != null) {
+                // Keep `this.maze` (base maze) untouched; adopt wire directly as the
+                // authoritative frozen maze for the current epoch.
+                if (wire != null && maze != null && wire.size() == maze.size()) {
+                    wire.copySealedFrom(maze);
+                    frozenMaze = wire;
+                    frozenKey = computeFrozenKey();
+                    untrustedFrozenKey = null;
+                    planner.clearCache();
+                } else if (wire != null && maze == null) {
+                    maze = wire;
+                    size = wire.size();
+                    seedHex = null;
+                    planner.clearCache();
+                    requestStateSync();
+                }
+            } else if (wire != null) {
+                // Pre-mutation node: wire maze is the base maze.
+                if (maze != null && maze.size() == wire.size()) {
+                    wire.copyKnownFrom(maze);
+                    wire.copySealedFrom(maze);
+                }
+                maze = wire;
+                size = wire.size();
+                planner.clearCache();
+            }
+            if (maze != null) {
+                maze.applySealed(msg.get("sealed_walls"));
+                maze.applyOpened(msg.get("opened_walls"));
+            }
             AnsiLog.ok("wall solved  walls=%d  pos=%s", wallsSolved, current);
         } else {
+            // Rejected wall solve does not carry movenonce; roll back the uncommitted
+            // wall-hit nonce so the next move does not desync by +1.
+            if (msg.has("movenonce")) {
+                moveNonce = msg.path("movenonce").asLong(moveNonce);
+            } else if (moveNonce > 0) {
+                moveNonce--;
+            }
             AnsiLog.err("wall solve rejected: %s", msg.path("error").asText("unknown"));
         }
         busy = false;
@@ -821,18 +935,25 @@ public final class MinerSession {
         }
     }
 
+    private String computeFrozenKey() {
+        if (maze == null || mutState == null || seedHex == null || seedHex.isBlank()) {
+            return null;
+        }
+        return seedHex + ":" + mutState.epoch() + ":" + mutState.entropyHash()
+                + ":" + mutState.protectedZ() + ":" + mutState.startPos()
+                + ":" + growthCount + ":" + maze.size() + ":" + mazeRoot;
+    }
+
     /**
      * Maze the planner should route on: the frozen epoch maze when attested
      * mut_* state and the maze seed are known, else the base maze. Sealed
      * walls from the node still apply on top of the frozen maze.
      */
-    private Maze effectiveMaze() {
-        if (maze == null || mutState == null || seedHex == null || seedHex.isBlank()) {
+    Maze effectiveMaze() {
+        String key = computeFrozenKey();
+        if (key == null) {
             return maze;
         }
-        String key = seedHex + ":" + mutState.epoch() + ":" + mutState.entropyHash()
-                + ":" + mutState.protectedZ() + ":" + mutState.startPos()
-                + ":" + growthCount + ":" + maze.size() + ":" + mazeRoot;
         if (!key.equals(frozenKey) || frozenMaze == null) {
             frozenMaze = MazeMutation.frozenMaze(
                     maze.baseWallsSnapshot(), maze.size(), seedHex, mutState, growthCount);
@@ -856,42 +977,54 @@ public final class MinerSession {
         return frozenMaze;
     }
 
-    private void applyMazeFields(JsonNode msg) {
+    void applyMazeFields(JsonNode msg) {
         applyMutFields(msg);
+        // Only seed_hex is the maze seed; msg["seed"] on wall_hit is the
+        // wall PoW seed (keccak hex, also 64 chars) and must not be
+        // adopted as seedHex.
         String sh = msg.path("seed_hex").asText("");
-        if (sh.length() == 64 && !sh.equals(seedHex)) {
+        boolean seedChanged = sh.length() == 64 && !sh.equals(seedHex);
+        if (seedChanged) {
             seedHex = sh;
+            frozenMaze = null;
             frozenKey = null;
+            untrustedFrozenKey = null;
         }
         if (msg.has("size")) size = msg.path("size").asInt(size);
+        // maze_init / catch ack use "maze_root"; maze_state uses "mazeroot" (node.py:50908).
         String newRoot = msg.path("maze_root").asText(null);
-        boolean rootChanged = newRoot != null && !newRoot.equals(mazeRoot);
-        if (rootChanged && msg.has("seed_hex") && !msg.path("seed_hex").asText("").isBlank()) {
+        if (newRoot == null || newRoot.isBlank()) {
+            newRoot = msg.path("mazeroot").asText(null);
+        }
+        boolean rootChanged = newRoot != null && !newRoot.isBlank() && !newRoot.equals(mazeRoot);
+        if ((rootChanged || seedChanged || maze == null) && sh.length() == 64) {
             Maze resolved = resolveMaze(msg, size, newRoot, "sync");
             if (resolved != null) {
-                if (maze != null && maze.size() == resolved.size()) {
+                if (maze != null && maze.size() == resolved.size() && !seedChanged && !rootChanged) {
                     resolved.copyKnownFrom(maze);
                     resolved.copySealedFrom(maze);
                 }
                 maze = resolved;
-                mazeRoot = newRoot;
+                if (newRoot != null && !newRoot.isBlank()) mazeRoot = newRoot;
                 size = resolved.size();
+                frozenMaze = null;
+                frozenKey = null;
                 planner.clearCache();
             }
         } else if (msg.has("maze") && !msg.get("maze").isNull()) {
             Maze wire = Maze.fromWire(msg.get("maze"), size);
             if (wire != null) {
-                // Wall-hit acks carry a fresh wire maze; replacing the
-                // object would forget the wall we just learned and the
-                // planner loops into it forever. Carry learned/sealed
-                // walls over when the size matches.
-                if (maze != null && maze.size() == wire.size()) {
+                // Only carry learned/sealed walls when the underlying maze identity
+                // did not change (same size, seed, and root).
+                if (maze != null && maze.size() == wire.size() && !seedChanged && !rootChanged) {
                     wire.copyKnownFrom(maze);
                     wire.copySealedFrom(maze);
                 }
                 maze = wire;
-                if (newRoot != null) mazeRoot = newRoot;
+                if (newRoot != null && !newRoot.isBlank()) mazeRoot = newRoot;
                 size = wire.size();
+                frozenMaze = null;
+                frozenKey = null;
                 planner.clearCache();
             }
         }
@@ -1021,6 +1154,18 @@ public final class MinerSession {
                 goal != null ? goal.toString() : "(?,?)",
                 difficulty, blockId, balanceSubs, mRate());
     }
+
+    // Package-private accessors for protocol unit tests
+    Maze baseMaze() { return maze; }
+    String seedHex() { return seedHex; }
+    String mazeRoot() { return mazeRoot; }
+    long moveNonce() { return moveNonce; }
+    long growthCount() { return growthCount; }
+    int goalsReached() { return goalsReached; }
+    int size() { return size; }
+    Point3 current() { return current; }
+    void setMoveNonceForTest(long nonce) { this.moveNonce = nonce; }
+    void setLastDirForTest(String dir) { this.lastDir = dir; }
 
     private void sendJson(Object payload) throws Exception {
         String text = MAPPER.writeValueAsString(payload);

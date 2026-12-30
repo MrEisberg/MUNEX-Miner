@@ -69,4 +69,50 @@ class MazeMutationTest {
         assertTrue(maze.isOpen(1, 1, 1), "mutation closure must revert after epoch");
         assertEquals(0, maze.knownWallCount());
     }
+
+    @Test
+    void markWallAndClearKnownWallsNeverMutateBaseWalls() {
+        int size = 5;
+        boolean[] base = new boolean[size * size * size];
+        Point3 baseWall = new Point3(2, 2, 2);
+        Point3 openCell = new Point3(1, 1, 1);
+        base[baseWall.toIndex(size)] = true;
+        Maze maze = new Maze(size, base);
+
+        // Hitting a base wall (e.g. via stale frozen opening) and an open cell (closure)
+        maze.markWall(baseWall);
+        maze.markWall(openCell);
+        assertFalse(maze.isOpen(baseWall.x(), baseWall.y(), baseWall.z()));
+        assertFalse(maze.isOpen(openCell.x(), openCell.y(), openCell.z()));
+
+        // baseWallsSnapshot must NOT include learned walls on open cells
+        boolean[] snap = maze.baseWallsSnapshot();
+        assertTrue(snap[baseWall.toIndex(size)], "base wall must stay true in snapshot");
+        assertFalse(snap[openCell.toIndex(size)], "learned wall must not leak into base snapshot");
+        assertFalse(maze.isBaseWall(openCell), "learned wall is not a base wall");
+
+        // Epoch rollover: clearing knownWalls must NOT punch a hole in baseWall
+        maze.clearKnownWalls();
+        assertFalse(maze.isOpen(baseWall.x(), baseWall.y(), baseWall.z()), "base wall must remain closed after clearKnownWalls");
+        assertTrue(maze.isBaseWall(baseWall), "base wall flag must survive clearKnownWalls");
+        assertTrue(maze.isOpen(openCell.x(), openCell.y(), openCell.z()), "learned closure must reopen");
+    }
+
+    @Test
+    void outOfBoundsStartPosDoesNotAliasAndRevertsClosures() {
+        int size = 5;
+        boolean[] base = new boolean[size * size * size]; // all open
+        // (5, 0, 0) would alias to index 5 = (0, 1, 0) if toIndex() were called without bounds check
+        MazeMutation.EpochState oobState = new MazeMutation.EpochState(
+                1, 14000, "22".repeat(32), 4, new Point3(5, 0, 0));
+        Maze frozen = MazeMutation.frozenMaze(base, size, "11".repeat(32), oobState, 1);
+        // Because startPos is OOB, bfsReachable returns false and all closures revert -> all cells remain open
+        for (int z = 0; z < size; z++) {
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    assertTrue(frozen.isOpen(x, y, z), "closure should have reverted for OOB startPos at " + x + "," + y + "," + z);
+                }
+            }
+        }
+    }
 }

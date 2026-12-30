@@ -106,7 +106,6 @@ public final class Maze {
             int idx = p.toIndex(size);
             if (!knownWalls.get(idx)) {
                 knownWalls.set(idx);
-                walls[idx] = true;
                 mutationVersion++;
             }
         }
@@ -138,7 +137,6 @@ public final class Maze {
                 if (sealed.get(idx) || knownWalls.get(idx)) {
                     sealed.clear(idx);
                     knownWalls.clear(idx);
-                    walls[idx] = false;
                     changed = true;
                 }
             }
@@ -158,12 +156,6 @@ public final class Maze {
      */
     public void clearKnownWalls() {
         if (!knownWalls.isEmpty()) {
-            // markWall also sets walls[]; restore those cells to open. Cells
-            // that were base walls are never in knownWalls as learned hits
-            // on an already-walled cell do not change state, but a cell can
-            // be both if sealed/opened churn touched it - reopening is the
-            // safe direction (planner re-learns on the next hit).
-            knownWalls.stream().forEach(idx -> walls[idx] = false);
             knownWalls.clear();
             mutationVersion++;
         }
@@ -181,13 +173,9 @@ public final class Maze {
     /** Copies wall-hit-learned walls from another maze of the same size. */
     public void copyKnownFrom(Maze other) {
         if (other != null && other.size == size) {
-            other.knownWalls.stream().forEach(idx -> {
-                if (idx < walls.length && !knownWalls.get(idx)) {
-                    knownWalls.set(idx);
-                    walls[idx] = true;
-                    mutationVersion++;
-                }
-            });
+            int before = knownWalls.cardinality();
+            knownWalls.or(other.knownWalls);
+            if (knownWalls.cardinality() != before) mutationVersion++;
         }
     }
 

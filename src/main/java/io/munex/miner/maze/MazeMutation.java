@@ -54,7 +54,9 @@ public final class MazeMutation {
                                   EpochState state, long growthCount) {
         boolean[] walls = baseWalls.clone();
         int goalIdx = walls.length - 1;
-        int startIdx = state.startPos().toIndex(size);
+        Point3 start = state.startPos();
+        int startIdx = (start != null && inBounds(start.x(), start.y(), start.z(), size))
+                ? start.toIndex(size) : -1;
 
         byte[] seed = hex32(seedHex);
         byte[] entropy = hex32(state.entropyHash());
@@ -157,10 +159,10 @@ public final class MazeMutation {
 
     private static boolean bfsReachable(boolean[] walls, int size, int startIdx, int goalIdx) {
         // Stale epoch state (ghost shrink) can carry a start pos from a
-        // larger maze; treat as reachable so closures revert instead of
-        // crashing the session.
+        // larger maze; treat as unreachable so closures revert instead of
+        // crashing the session (matches node.rs inb(start) check).
         if (startIdx < 0 || startIdx >= walls.length || goalIdx < 0 || goalIdx >= walls.length) {
-            return true;
+            return false;
         }
         if (startIdx == goalIdx) {
             return true;
