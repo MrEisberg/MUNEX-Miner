@@ -10,6 +10,7 @@ import io.munex.miner.crypto.MinerKey;
 import io.munex.miner.crypto.PoWSolver;
 import io.munex.miner.maze.Maze;
 import io.munex.miner.maze.MazeGenerator;
+import io.munex.miner.maze.MazeMutation;
 import io.munex.miner.maze.Point3;
 import io.munex.miner.maze.SmartPlanner;
 import io.munex.miner.util.AnsiLog;
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MinerSession {
 
     private static final String MOVE_DOMAIN = "MCXPOGMOVEV1";
+    private static final String MOVE_DOMAIN_V2 = "MCXPOGMOVEV2";
     private static final Set<String> EXCLUDED_BLOCK_FIELDS = Set.of("hash", "signature", "pqc_signature", "finalized");
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true))
@@ -92,6 +94,13 @@ public final class MinerSession {
     private long lastSyncAtMs;
     private int rejectsInRow;
 
+    // MUTATION-13800 frozen epoch maze state (attested via mut_* fields)
+    private String seedHex;
+    private MazeMutation.EpochState mutState;
+    private Maze frozenMaze;
+    private String frozenKey;
+    private long knownWallsEpoch = -1;
+
     // Stats
     private int accepted;
     private int attempts;
@@ -121,7 +130,7 @@ public final class MinerSession {
     }
 
     private DashboardServer.MazeView buildMazeView(String clientRoot) {
-        Maze m = this.maze;
+        Maze m = effectiveMaze();
         Point3 c = this.current;
         Point3 g = this.goal;
         Point3 gh = this.ghost;
@@ -375,6 +384,9 @@ public final class MinerSession {
             maze.applySealed(msg.get("sealed_walls"));
             maze.applyOpened(msg.get("opened_walls"));
         }
+        String initSeed = msg.path("seed_hex").asText("");
+        if (!initSeed.isBlank()) seedHex = initSeed;
+        applyMutFields(msg);
         awaitingSync = false;
         if (inFlight) {
             // Preserve in-flight move tracking when node pushes maze_init mid-move (e.g. ctn ghost shrink)
@@ -466,6 +478,10 @@ public final class MinerSession {
                     maze.applySealed(msg.get("sealed_walls"));
                     maze.applyOpened(st.get("opened_walls"));
                 }
+                mutState = null;
+                frozenMaze = null;
+                frozenKey = null;
+                applyMutFields(msg);
                 AnsiLog.ok("goal reached!  goals=%d  new size=%d³  gc=%d  spawn=%s  goal=%s",
                         goalsReached, size, growthCount, current, goal);
             } else {
@@ -545,6 +561,7 @@ public final class MinerSession {
         pacer.noteWallHit();
         if (maze != null && pendingPos != null) {
             maze.markWall(pendingPos);
+            if (mutState != null) knownWallsEpoch = mutState.epoch();
             planner.invalidatePlan();
         }
         applyMazeFields(msg);
@@ -639,7 +656,7 @@ public final class MinerSession {
             Thread.sleep(delayMs);
         }
 
-        SmartPlanner.PlanChoice choice = planner.nextMove(maze, current, goal, ghost, growthCount);
+        SmartPlanner.PlanChoice choice = planner.nextMove(effectiveMaze(), current, goal, ghost, growthCount);
         if (choice == null) {
             requestStateSync();
             return;
@@ -654,14 +671,23 @@ public final class MinerSession {
         lastDir = direction;
         lastMethod = choice.method();
 
+        // MUTATION-13800: sign V2 (binding mut_epoch + entropy height) when
+        // the node has attested epoch state for the epoch this move lands
+        // in; otherwise exact V1, which old nodes accept unchanged.
+        long moveEpoch = (moveNonce - 1) / MazeMutation.EPOCH_MOVES;
+        boolean useV2 = mutState != null && mutState.epoch() == moveEpoch;
         Map<String, Object> authMap = new LinkedHashMap<>();
-        authMap.put("domain", MOVE_DOMAIN);
+        authMap.put("domain", useV2 ? MOVE_DOMAIN_V2 : MOVE_DOMAIN);
         authMap.put("chainid", options.chainId());
         authMap.put("minerid", key.minerId());
         authMap.put("mazeid", mazeKey.publicHex());
         authMap.put("mazeversion", growthCount);
         authMap.put("movenonce", moveNonce);
         authMap.put("direction", direction);
+        if (useV2) {
+            authMap.put("mut_epoch", mutState.epoch());
+            authMap.put("mut_entropy_height", mutState.entropyHeight());
+        }
 
         byte[] authBytes = CanonicalJson.encode(authMap);
         String sig = key.signMessage(authBytes);
@@ -673,6 +699,10 @@ public final class MinerSession {
         moveMsg.put("direction", direction);
         moveMsg.put("signature", sig);
         moveMsg.put("move_nonce", moveNonce);
+        if (useV2) {
+            moveMsg.put("mut_epoch", mutState.epoch());
+            moveMsg.put("mut_entropy_height", mutState.entropyHeight());
+        }
 
         pacer.recordSend();
         sendJson(moveMsg);
@@ -681,6 +711,10 @@ public final class MinerSession {
     private Maze resolveMaze(JsonNode msg, int expectedSize, String expectedRoot, String tag) {
         String seedHex = msg.path("seed_hex").asText("");
         if (seedHex.isBlank()) seedHex = msg.path("seed").asText("");
+        if (!seedHex.isBlank()) {
+            this.seedHex = seedHex;
+            frozenKey = null;
+        }
         if (options.localGenEnabled() && !seedHex.isBlank() && expectedSize >= 5) {
             int densityPpm = msg.has("density_ppm") ? msg.path("density_ppm").asInt(500_000)
                     : msg.has("wall_density_ppm") ? msg.path("wall_density_ppm").asInt(500_000)
@@ -708,7 +742,57 @@ public final class MinerSession {
         return Maze.fromWire(msg.get("maze"), expectedSize);
     }
 
+
+    /** Adopts attested mut_* epoch state from any node message carrying it. */
+    private void applyMutFields(JsonNode msg) {
+        if (msg == null || !msg.has("mut_epoch")) return;
+        long epoch = msg.path("mut_epoch").asLong(-1);
+        if (epoch < 0) return;
+        Point3 start = Point3.fromJson(msg.get("mut_start_pos"));
+        if (start == null) start = current != null ? current : new Point3(0, 0, 0);
+        MazeMutation.EpochState next = new MazeMutation.EpochState(
+                epoch,
+                msg.path("mut_entropy_height").asLong(0),
+                msg.path("mut_entropy_hash").asText(""),
+                msg.path("mut_protected_z").asInt(start.z()),
+                start);
+        if (!next.equals(mutState)) {
+            mutState = next;
+            frozenKey = null;
+            // Mutation closures revert at epoch rollover: walls learned by
+            // wall hits in an earlier epoch are false walls now.
+            if (maze != null && knownWallsEpoch >= 0 && knownWallsEpoch < epoch) {
+                maze.clearKnownWalls();
+                planner.invalidatePlan();
+            }
+            knownWallsEpoch = epoch;
+        }
+    }
+
+    /**
+     * Maze the planner should route on: the frozen epoch maze when attested
+     * mut_* state and the maze seed are known, else the base maze. Sealed
+     * walls from the node still apply on top of the frozen maze.
+     */
+    private Maze effectiveMaze() {
+        if (maze == null || mutState == null || seedHex == null || seedHex.isBlank()) {
+            return maze;
+        }
+        String key = seedHex + ":" + mutState.epoch() + ":" + mutState.entropyHash()
+                + ":" + mutState.protectedZ() + ":" + mutState.startPos()
+                + ":" + growthCount + ":" + maze.size() + ":" + mazeRoot;
+        if (!key.equals(frozenKey) || frozenMaze == null) {
+            frozenMaze = MazeMutation.frozenMaze(
+                    maze.baseWallsSnapshot(), maze.size(), seedHex, mutState, growthCount);
+            frozenKey = key;
+            planner.invalidatePlan();
+        }
+        frozenMaze.copySealedFrom(maze);
+        return frozenMaze;
+    }
+
     private void applyMazeFields(JsonNode msg) {
+        applyMutFields(msg);
         if (msg.has("size")) size = msg.path("size").asInt(size);
         String newRoot = msg.path("maze_root").asText(null);
         boolean rootChanged = newRoot != null && !newRoot.equals(mazeRoot);
@@ -745,6 +829,7 @@ public final class MinerSession {
     }
 
     private void applyStateObject(JsonNode st) {
+        applyMutFields(st);
         Point3 cur = Point3.fromJson(st.get("current"));
         if (cur != null) current = cur;
         Point3 pos = Point3.fromJson(st.get("position"));

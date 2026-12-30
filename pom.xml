@@ -9,7 +9,7 @@
     <version>1.0.0</version>
     <packaging>jar</packaging>
     <name>Munex Java 21 PC Miner</name>
-    <description>High-performance Java 21 Munex PoG MOVEV1 miner with exact-ghost lookahead, local R63 maze generation, and adaptive pacing</description>
+    <description>High-performance Java 21 Munex PoG MOVEV1/V2 miner with exact-ghost lookahead, local R63 maze generation, and adaptive pacing</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

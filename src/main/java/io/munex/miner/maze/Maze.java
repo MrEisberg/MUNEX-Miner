@@ -145,4 +145,38 @@ public final class Maze {
         }
         if (changed) mutationVersion++;
     }
+
+    /** Copy of the base walls (flat z,y,x), without sealed/known overlays. */
+    public boolean[] baseWallsSnapshot() {
+        return walls.clone();
+    }
+
+    /**
+     * Forgets walls learned from wall hits. Mutation closures revert every
+     * epoch, so learned walls must not outlive the epoch they were hit in;
+     * otherwise the local maze accumulates false walls forever.
+     */
+    public void clearKnownWalls() {
+        if (!knownWalls.isEmpty()) {
+            // markWall also sets walls[]; restore those cells to open. Cells
+            // that were base walls are never in knownWalls as learned hits
+            // on an already-walled cell do not change state, but a cell can
+            // be both if sealed/opened churn touched it - reopening is the
+            // safe direction (planner re-learns on the next hit).
+            knownWalls.stream().forEach(idx -> walls[idx] = false);
+            knownWalls.clear();
+            mutationVersion++;
+        }
+    }
+
+    /** Copies sealed-wall state from another maze of the same size. */
+    public void copySealedFrom(Maze other) {
+        if (other != null && other.size == size) {
+            sealed.or(other.sealed);
+        }
+    }
+
+    public int knownWallCount() {
+        return knownWalls.cardinality();
+    }
 }

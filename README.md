@@ -2,7 +2,7 @@
 
 [![Build and Release](https://github.com/MrEisberg/MUNEX-Miner/actions/workflows/build-release.yml/badge.svg)](https://github.com/MrEisberg/MUNEX-Miner/actions/workflows/build-release.yml)
 
-High-performance Java 21 miner for **Munex (MCX) Proof-of-Game** (`MCXPOGMOVEV1`): your miners navigate 3D mazes over a WebSocket connection to a Munex node, racing a ghost to the goal — bigger mazes, more lottery weight. This implementation has feature parity with the Python reference miner, significantly higher effective throughput than the official Go miner, and an embedded web dashboard with block explorer and maze visualizer.
+High-performance Java 21 miner for **Munex (MCX) Proof-of-Game** (`MCXPOGMOVEV1`/`MCXPOGMOVEV2`): your miners navigate 3D mazes over a WebSocket connection to a Munex node, racing a ghost to the goal — bigger mazes, more lottery weight. This implementation has feature parity with the Python reference miner, significantly higher effective throughput than the official Go miner, and an embedded web dashboard with block explorer and maze visualizer.
 
 Defaults to the **testnet** (`--chain-id 6621`); pass `--chain-id 6620` for mainnet.
 
@@ -42,7 +42,8 @@ On first run without a wallet, the miner prompts you to generate one or paste an
 - **R63 local maze generation.** Bit-exact port of the node's deterministic maze generation (`ConsensusRng` Keccak-256, articulation fast path, bidirectional BFS over flat arrays, LRU cache with single-flight dedup). Giant mazes (size 40–52) generate in ~0.5–2 s instead of ~45 s in Python. Handles `draw_challenge` (GIVE-CHECK) frames with strict validation. Disable with `--no-local-gen` to use node-supplied mazes only.
 - **Adaptive pacing.** Keeps each miner safely under the node's 1200 req/60 s WebSocket limit: rolling 60 s budget guard, wall-hit cost scaling, AIMD backoff on rejects/rate-limits. Default target 16 req/s per miner (`--target-rps`), vs. the Go miner's hardcoded 3.3 req/s cap.
 - **Crypto.** BIP-62 low-S `secp256k1` signing (RFC 6979 deterministic ECDSA), Ethereum-style Keccak-256 wallet derivation, canonical JSON matching Python/Go byte-for-byte, hardware-accelerated SHA-256 (JVM SHA-NI intrinsics) for registration memory challenges and multi-threaded `wall_hit` PoW.
-- **Wire protocol.** Full MOVEV1 session: registration (incl. R24 `takeover_sig`), memory challenge, sparse (`{"open": [...]}`) and dense maze decoding, `sealed_walls`/`opened_walls`, move acks with nonce resync, block production/signing, heartbeats and balance telemetry.
+- **Epoch maze mutation (MUTATION-13800).** Bit-exact port of the node's frozen epoch maze: every 16 accepted moves the maze mutates deterministically (seeded xorshift64* keyed by maze seed, entropy block hash, epoch, growthcount, protected z-level). The miner rebuilds the exact frozen maze from the attested `mut_*` fields, plans on it instead of the base maze, signs moves as `MCXPOGMOVEV2` binding `mut_epoch` + entropy height, and forgets wall-hit-learned walls at epoch rollover (closures revert). Falls back to exact V1 signing when the node attests no epoch state.
+- **Wire protocol.** Full MOVEV1/V2 session: registration (incl. R24 `takeover_sig`), memory challenge, sparse (`{"open": [...]}`) and dense maze decoding, `sealed_walls`/`opened_walls`, move acks with nonce resync, block production/signing, heartbeats and balance telemetry.
 
 ## Web Dashboard
 
@@ -76,7 +77,8 @@ Opt-in via `--web-port <port>` (off by default), served by the JDK's built-in HT
 | `--node-db <path>` | — | Local node `microcore.db` for the Block Explorer |
 | `--quiet` | off | Suppress per-move log lines |
 | `--duration <sec>` | — | Exit after N seconds (benchmarking) |
-| `--generate` | — | Generate a new wallet and exit (`--no-save` to not write `wallet.json`) |
+| `--generate` | — | Generate a new wallet and exit |
+| `--no-save` | off | With `--generate`, do not write `wallet.json` |
 | `--no-local-gen` | off | Disable R63 local maze generation |
 | `--help` | — | Show usage |
 
@@ -118,7 +120,7 @@ Only two runtime dependencies (BouncyCastle, Jackson); JUnit 5 for tests. CI bui
 | `io.munex.miner` | `Main` — CLI, wallet resolution, swarm/failover worker spawning on virtual threads |
 | `io.munex.miner.crypto` | `MinerKey` (secp256k1 identity, maze-key derivation), `PoWSolver` (memory challenge + wall-hit PoW), `CanonicalJson` |
 | `io.munex.miner.maze` | `Maze`/`Point3`, `MazeGenerator` (R63 local generation + draw challenge), `SmartPlanner` (ghost lookahead) |
-| `io.munex.miner.net` | `MinerSession` (MOVEV1 WebSocket protocol), `AdaptivePacer`, `NodeDiscovery` |
+| `io.munex.miner.net` | `MinerSession` (MOVEV1/V2 WebSocket protocol), `AdaptivePacer`, `NodeDiscovery` |
 | `io.munex.miner.web` | `DashboardServer` (embedded dashboard/explorer/visualizer), `ExplorerQueries` (read-only SQLite) |
 | `io.munex.miner.util` | `AnsiLog` — coloured terminal logging + periodic status box |
 
