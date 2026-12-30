@@ -481,6 +481,41 @@ public final class MinerSession {
                 mutState = null;
                 frozenMaze = null;
                 frozenKey = null;
+                // New maze = new seed. resolveMaze above stored it only if
+                // the ack carried seed_hex/seed; if it fell back to the
+                // wire maze, seedHex still holds the OLD maze's seed and
+                // the frozen maze would be derived from the wrong key.
+                // Drop it and resync so the node re-attests the new seed.
+                String ackSeed = msg.path("seed_hex").asText("");
+                if (ackSeed.isBlank()) ackSeed = msg.path("seed").asText("");
+                if ((ackSeed.isBlank() || ackSeed.length() != 64) && seedHex != null) {
+                    // Derive locally, exactly as node _compute_new_maze_params:
+                    // entropy = keccak(direction || movenonce u64be)
+                    // newseed = keccak("MCXPOGGROWTHV1" || oldseed || entropy
+                    //                  || minerid || (growthcount) u64be)
+                    // ack growthcount is the OLD row value; node binds old+1.
+                    try {
+                        byte[] dirBytes = lastDir.getBytes(StandardCharsets.US_ASCII);
+                        byte[] entIn = new byte[dirBytes.length + 8];
+                        System.arraycopy(dirBytes, 0, entIn, 0, dirBytes.length);
+                        long mn = moveNonce;
+                        for (int i = 7; i >= 0; i--) { entIn[dirBytes.length + i] = (byte) mn; mn >>>= 8; }
+                        byte[] entropy = MinerKey.keccak256(entIn);
+                        byte[] minerIdBytes = key.minerId().getBytes(StandardCharsets.UTF_8);
+                        byte[] seedIn = new byte[14 + 32 + 32 + minerIdBytes.length + 8];
+                        System.arraycopy("MCXPOGGROWTHV1".getBytes(StandardCharsets.US_ASCII), 0, seedIn, 0, 14);
+                        System.arraycopy(HEX.parseHex(seedHex), 0, seedIn, 14, 32);
+                        System.arraycopy(entropy, 0, seedIn, 46, 32);
+                        System.arraycopy(minerIdBytes, 0, seedIn, 78, minerIdBytes.length);
+                        long gc = growthCount + 1;
+                        for (int i = 7; i >= 0; i--) { seedIn[seedIn.length - 8 + i] = (byte) gc; gc >>>= 8; }
+                        seedHex = HEX.formatHex(MinerKey.keccak256(seedIn));
+                        frozenKey = null;
+                    } catch (Exception e) {
+                        seedHex = null;
+                        requestStateSync();
+                    }
+                }
                 applyMutFields(msg);
                 AnsiLog.ok("goal reached!  goals=%d  new size=%d³  gc=%d  spawn=%s  goal=%s",
                         goalsReached, size, growthCount, current, goal);
@@ -788,11 +823,19 @@ public final class MinerSession {
             planner.invalidatePlan();
         }
         frozenMaze.copySealedFrom(maze);
+        // Learned walls must overlay the frozen maze too, or the planner
+        // routes into the same closure repeatedly within an epoch.
+        frozenMaze.copyKnownFrom(maze);
         return frozenMaze;
     }
 
     private void applyMazeFields(JsonNode msg) {
         applyMutFields(msg);
+        String sh = msg.path("seed_hex").asText("");
+        if (sh.length() == 64 && !sh.equals(seedHex)) {
+            seedHex = sh;
+            frozenKey = null;
+        }
         if (msg.has("size")) size = msg.path("size").asInt(size);
         String newRoot = msg.path("maze_root").asText(null);
         boolean rootChanged = newRoot != null && !newRoot.equals(mazeRoot);

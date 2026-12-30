@@ -176,6 +176,16 @@ public final class Maze {
         }
     }
 
+    /** Copies wall-hit-learned walls from another maze of the same size. */
+    public void copyKnownFrom(Maze other) {
+        if (other != null && other.size == size) {
+            other.knownWalls.stream().forEach(idx -> {
+                knownWalls.set(idx);
+                walls[idx] = true;
+            });
+        }
+    }
+
     public int knownWallCount() {
         return knownWalls.cardinality();
     }
