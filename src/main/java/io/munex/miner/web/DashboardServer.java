@@ -90,6 +90,8 @@ public final class DashboardServer {
     private volatile double globalShrinkFactor;
     private volatile long netActiveMazes;
     private volatile long netActiveWeight;
+    private volatile long netWeightBlock;
+    private volatile String netWeightSource = "";
     private int tickCount;
     private HttpServer server;
     private ScheduledExecutorService sampler;
@@ -183,25 +185,39 @@ public final class DashboardServer {
         } catch (Exception ignored) {}
     }
 
+    /**
+     * Network weight for the share estimate. Primary source: the latest
+     * block's lottery_draw candidates (the actual eligible pool for that
+     * draw, each with its weight) from the node DB. Falls back to the
+     * maze_attestations estimate (mazes active in the last 100 blocks)
+     * when no block proof carries candidates yet.
+     */
     private void pollNetworkWeight() {
         if (nodeDbPath.isBlank()) return;
         try {
             long curHeight = MAPPER.readTree(cachedNodeHealthJson).path("height").asLong(0);
             if (curHeight <= 0) return;
             long minBlock = Math.max(0, curHeight - 100);
-            String py = "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=1);"
-                    + "r=c.execute('SELECT COUNT(*), COALESCE(SUM(last_size*last_size*last_size - 125), 0) "
+            String py = "import sqlite3,sys,json; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=1);"
+                    + "row=c.execute('SELECT id, proof FROM blocks ORDER BY id DESC LIMIT 1').fetchone();"
+                    + "cands=[];"
+                    + "\ntry:\n cands=(json.loads(row[1]).get('lottery_draw') or {}).get('candidates') or []\nexcept Exception: pass\n"
+                    + "w=sum(int(x.get('weight',0) or 0) for x in cands if isinstance(x,dict));"
+                    + "\nif cands and w>0:\n print(len(cands), w, row[0], 'candidates')\nelse:\n"
+                    + " r=c.execute('SELECT COUNT(*), COALESCE(SUM(last_size*last_size*last_size - 125), 0) "
                     + "FROM maze_attestations WHERE last_size > 5 AND last_block >= ?', (int(sys.argv[2]),)).fetchone();"
-                    + "print(r[0], r[1])";
+                    + " print(r[0], r[1], 0, 'attestations')";
             Process p = new ProcessBuilder("python3", "-c", py, nodeDbPath, Long.toString(minBlock))
                     .redirectErrorStream(true)
                     .start();
             if (p.waitFor(3, TimeUnit.SECONDS) && p.exitValue() == 0) {
                 String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
                 String[] parts = out.split("\\s+");
-                if (parts.length == 2) {
+                if (parts.length == 4) {
                     netActiveMazes = Long.parseLong(parts[0]);
                     netActiveWeight = Long.parseLong(parts[1]);
+                    netWeightBlock = Long.parseLong(parts[2]);
+                    netWeightSource = parts[3];
                 }
             } else {
                 p.destroyForcibly();
@@ -363,6 +379,8 @@ public final class DashboardServer {
         root.put("global_shrink_factor", globalShrinkFactor);
         root.put("net_active_mazes", netActiveMazes);
         root.put("net_active_weight", netActiveWeight);
+        root.put("net_weight_block", netWeightBlock);
+        root.put("net_weight_source", netWeightSource);
         double sharePct = netActiveWeight > 0
                 ? Math.min(100.0, (totalWeight * 100.0) / Math.max(netActiveWeight, totalWeight))
                 : 0.0;
@@ -818,7 +836,9 @@ public final class DashboardServer {
                   const avgS = d.global_avg_size > 0 ? d.global_avg_size.toFixed(1) + '³' : '—';
                   const shF = d.global_shrink_factor > 0 ? d.global_shrink_factor.toFixed(2) + '×' : '—';
                   document.getElementById('netMeta').textContent = d.net_active_weight > 0
-                    ? `${d.net_active_mazes} active · net ${(d.net_active_weight).toLocaleString()} · avg ${avgS}`
+                    ? (d.net_weight_source === 'candidates'
+                        ? `${d.net_active_mazes} candidates · net ${(d.net_active_weight).toLocaleString()} · block #${d.net_weight_block}`
+                        : `${d.net_active_mazes} active · net ${(d.net_active_weight).toLocaleString()} · avg ${avgS}`)
                     : `avg ${avgS} · shrink ${shF}`;
                   document.getElementById('balance').textContent = ((d.balance_subs || 0)/1e6).toFixed(3) + ' MCX';
                   document.getElementById('blocks').textContent = `${d.total_blocks} blocks signed`;
