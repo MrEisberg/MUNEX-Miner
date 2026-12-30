@@ -869,6 +869,10 @@ public final class MinerSession {
         if (rootChanged && msg.has("seed_hex") && !msg.path("seed_hex").asText("").isBlank()) {
             Maze resolved = resolveMaze(msg, size, newRoot, "sync");
             if (resolved != null) {
+                if (maze != null && maze.size() == resolved.size()) {
+                    resolved.copyKnownFrom(maze);
+                    resolved.copySealedFrom(maze);
+                }
                 maze = resolved;
                 mazeRoot = newRoot;
                 size = resolved.size();
@@ -877,6 +881,14 @@ public final class MinerSession {
         } else if (msg.has("maze") && !msg.get("maze").isNull()) {
             Maze wire = Maze.fromWire(msg.get("maze"), size);
             if (wire != null) {
+                // Wall-hit acks carry a fresh wire maze; replacing the
+                // object would forget the wall we just learned and the
+                // planner loops into it forever. Carry learned/sealed
+                // walls over when the size matches.
+                if (maze != null && maze.size() == wire.size()) {
+                    wire.copyKnownFrom(maze);
+                    wire.copySealedFrom(maze);
+                }
                 maze = wire;
                 if (newRoot != null) mazeRoot = newRoot;
                 size = wire.size();
