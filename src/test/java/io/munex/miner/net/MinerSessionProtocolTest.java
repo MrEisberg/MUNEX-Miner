@@ -263,4 +263,81 @@ class MinerSessionProtocolTest {
 
         assertEquals(expectedSeed, session.seedHex(), "MCXPOGGROWTHV1 fallback must bind old_growthcount + 1");
     }
+
+    @Test
+    void silentTickShrinkDetectedAcrossWallHitAndNonCatchMoveAck() throws Exception {
+        // Path 1: silent tick shrink 8->7, next move hits a wall (wall_hit updates this.size=7
+        // before wall_hit_solved arrives). handleWallSolved must still detect maze.size()==8 != 7,
+        // adopt the 7^3 wire maze without double-mutating, clear stale seedHex, and request state sync.
+        MinerSession s1 = newSession();
+        String seed8 = "66".repeat(32);
+        MazeGenerator.GeneratedMaze m8 = MazeGenerator.generatePure(seed8, 8, 500_000);
+        ObjectNode init = MAPPER.createObjectNode();
+        init.put("type", "maze_init");
+        init.put("size", 8);
+        init.put("maze_root", m8.mazeRoot());
+        init.put("seed_hex", seed8);
+        init.put("density_ppm", 500_000);
+        init.put("turb_ppm", 0);
+        init.put("growthcount", 4);
+        init.put("movenonce", 10);
+        init.putArray("start").add(0).add(0).add(0);
+        init.putArray("goal").add(7).add(7).add(7);
+        s1.handleMazeInit(init);
+
+        s1.setPendingPosForTest(new Point3(1, 0, 0));
+        ObjectNode wallHit = MAPPER.createObjectNode();
+        wallHit.put("type", "wall_hit");
+        wallHit.put("seed", "77".repeat(32)); // wall PoW seed (must NOT replace seedHex)
+        wallHit.put("difficulty", 1);
+        wallHit.put("size", 7);
+        wallHit.put("movenonce", 11);
+        wallHit.put("growthcount", 4);
+        wallHit.putArray("position").add(3).add(3).add(3); // teleported to shrunk spawn
+        s1.handleWallHit(wallHit);
+
+        assertEquals(seed8, s1.seedHex(), "wall_hit PoW seed must not overwrite maze seedHex");
+
+        Maze m7Wire = MazeGenerator.generatePure("88".repeat(32), 7, 506_000).toMutableMaze();
+        ObjectNode solved = MAPPER.createObjectNode();
+        solved.put("type", "wall_hit_solved");
+        solved.put("accepted", true);
+        solved.put("size", 7);
+        solved.put("movenonce", 10);
+        solved.put("growthcount", 4);
+        solved.putArray("position").add(3).add(3).add(3);
+        solved.putArray("goal").add(6).add(6).add(6);
+        solved.put("mut_epoch", 0);
+        solved.put("mut_entropy_height", 14000);
+        solved.put("mut_entropy_hash", "22".repeat(32));
+        solved.put("mut_protected_z", 3);
+        solved.putArray("mut_start_pos").add(3).add(3).add(3);
+        solved.set("maze", sparseWire(m7Wire));
+        s1.handleWallSolved(solved);
+
+        assertEquals(7, s1.size());
+        assertEquals(7, s1.baseMaze().size(), "must adopt shrunk wire maze instead of keeping stale 8^3 maze");
+        assertNull(s1.seedHex(), "stale seedHex must be cleared until maze_state arrives");
+        assertTrue(s1.awaitingSync(), "silent tick shrink via wall_hit must trigger state sync");
+
+        // Path 2: silent tick shrink 8->7, next move happens to land on an open cell
+        // (non-catch maze_move_ack with state.size=7 and teleported position).
+        MinerSession s2 = newSession();
+        s2.handleMazeInit(init);
+        s2.setPendingPosForTest(new Point3(1, 0, 0));
+
+        ObjectNode moveAck = MAPPER.createObjectNode();
+        moveAck.put("type", "maze_move_ack");
+        moveAck.put("success", true);
+        moveAck.put("movenonce", 11);
+        moveAck.put("growthcount", 4);
+        ObjectNode st = moveAck.putObject("state");
+        st.put("caught", false);
+        st.put("size", 7);
+        st.putArray("position").add(4).add(3).add(3);
+        s2.handleMoveAck(moveAck);
+
+        assertNull(s2.seedHex(), "silent shrink on non-catch move ack must clear stale seedHex");
+        assertTrue(s2.awaitingSync(), "silent shrink/teleport on non-catch move ack must trigger state sync");
+    }
 }

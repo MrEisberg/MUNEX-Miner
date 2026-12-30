@@ -101,6 +101,7 @@ public final class MinerSession {
     private String frozenKey;
     private long knownWallsEpoch = -1;
     private String untrustedFrozenKey;
+    private boolean resyncAfterWallSolve;
 
     // Stats
     private int accepted;
@@ -558,10 +559,24 @@ public final class MinerSession {
                 if (st != null && st.isObject()) {
                     applyStateObject(st);
                 }
-                if (isGhostCatch) {
-                    share = "ghost";
+                int stSize = (st != null && st.has("size")) ? st.path("size").asInt(size) : size;
+                boolean silentShrink = (maze != null && stSize > 0 && stSize != maze.size())
+                        || (maze != null && size > 0 && size != maze.size());
+                boolean silentTeleport = pendingPos != null && current != null && !current.equals(pendingPos);
+                if (isGhostCatch || silentShrink || silentTeleport) {
+                    if (isGhostCatch || silentShrink) share = "ghost";
+                    seedHex = null;
+                    mazeRoot = null;
+                    frozenMaze = null;
+                    frozenKey = null;
+                    untrustedFrozenKey = null;
                     planner.clearCache();
-                    AnsiLog.warn("caught by ghost — resyncing maze");
+                    if (isGhostCatch) {
+                        AnsiLog.warn("caught by ghost — resyncing maze");
+                    } else {
+                        AnsiLog.warn("silent maze shrink/teleport detected (maze=%d³ state=%d³ pos=%s expected=%s) — resyncing",
+                                maze != null ? maze.size() : size, stSize, current, pendingPos);
+                    }
                     requestStateSync();
                 }
             }
@@ -588,7 +603,7 @@ public final class MinerSession {
                 Point3 stGoal = Point3.fromJson(st.get("goal"));
                 if (stGoal != null) goal = stGoal;
                 int stSize = st.path("size").asInt(size);
-                if (stSize > 0 && stSize != size) {
+                if (stSize > 0 && (stSize != size || (maze != null && stSize != maze.size()))) {
                     requestStateSync();
                 }
             }
@@ -628,6 +643,7 @@ public final class MinerSession {
                     lastDir, lastMethod, moveNonce, paceSec, size, growthCount, balanceSubs, mRate());
         }
 
+        pendingPos = null;
         busy = false;
         publishSnapshot("mining");
     }
@@ -648,11 +664,20 @@ public final class MinerSession {
         }
     }
 
-    private void handleWallHit(JsonNode msg) throws Exception {
+    void handleWallHit(JsonNode msg) throws Exception {
         double paceSec = (System.currentTimeMillis() - lastMoveAtMs) / 1000.0;
         attempts++;
         pacer.noteWallHit();
-        if (maze != null && pendingPos != null) {
+        Point3 pos = Point3.fromJson(msg.get("position"));
+        int wallSize = msg.path("size").asInt(size);
+        boolean sizeMismatch = maze != null && wallSize > 0 && wallSize != maze.size();
+        boolean posTeleported = pos != null && current != null && !pos.equals(current);
+        if (sizeMismatch || posTeleported) {
+            // Silent tick ghost shrink / relocation happened before this move:
+            // don't pollute the old maze's knownWalls, and force a resync once
+            // wall_hit_solved arrives.
+            resyncAfterWallSolve = true;
+        } else if (maze != null && pendingPos != null) {
             if (maze.isBaseWall(pendingPos) && frozenKey != null) {
                 untrustedFrozenKey = frozenKey;
             }
@@ -661,7 +686,6 @@ public final class MinerSession {
             planner.invalidatePlan();
         }
         applyMazeFields(msg);
-        Point3 pos = Point3.fromJson(msg.get("position"));
         if (pos != null) current = pos;
         if (msg.has("movenonce")) moveNonce = msg.path("movenonce").asLong(moveNonce);
         if (msg.has("growthcount")) growthCount = msg.path("growthcount").asLong(growthCount);
@@ -690,11 +714,13 @@ public final class MinerSession {
 
     void handleWallSolved(JsonNode msg) {
         lastMoveAtMs = System.currentTimeMillis();
+        boolean needResync = resyncAfterWallSolve;
+        resyncAfterWallSolve = false;
         if (msg.path("accepted").asBoolean(false)) {
             wallsSolved++;
             int prevSize = this.size;
             int respSize = msg.path("size").asInt(prevSize);
-            boolean sizeChanged = respSize > 0 && respSize != prevSize;
+            boolean sizeChanged = respSize > 0 && (respSize != prevSize || (maze != null && respSize != maze.size()));
             boolean hasMut = msg.has("mut_epoch");
 
             applyMutFields(msg);
@@ -715,10 +741,10 @@ public final class MinerSession {
             // the maze on the next move and corrupt the base maze for all future epochs.
             Maze wire = (msg.has("maze") && !msg.get("maze").isNull())
                     ? Maze.fromWire(msg.get("maze"), respSize) : null;
-            if (sizeChanged) {
-                // Ghost caught us during the wall hit and shrank the maze; wall_hit_solved
-                // does not include seed_hex/maze_root. Hold the wire maze without seedHex
-                // (so effectiveMaze() won't re-mutate it) and resync base maze + seed.
+            if (sizeChanged || needResync) {
+                // Ghost caught us during a tick or wall hit and replaced/shrank the maze;
+                // wall_hit_solved does not include seed_hex/maze_root. Hold the wire maze
+                // without seedHex (so effectiveMaze() won't re-mutate it) and resync base maze + seed.
                 size = respSize;
                 seedHex = null;
                 mazeRoot = null;
@@ -1164,8 +1190,10 @@ public final class MinerSession {
     int goalsReached() { return goalsReached; }
     int size() { return size; }
     Point3 current() { return current; }
+    boolean awaitingSync() { return awaitingSync; }
     void setMoveNonceForTest(long nonce) { this.moveNonce = nonce; }
     void setLastDirForTest(String dir) { this.lastDir = dir; }
+    void setPendingPosForTest(Point3 pos) { this.pendingPos = pos; }
 
     private void sendJson(Object payload) throws Exception {
         String text = MAPPER.writeValueAsString(payload);
