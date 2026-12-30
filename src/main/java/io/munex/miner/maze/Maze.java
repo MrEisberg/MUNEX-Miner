@@ -172,7 +172,9 @@ public final class Maze {
     /** Copies sealed-wall state from another maze of the same size. */
     public void copySealedFrom(Maze other) {
         if (other != null && other.size == size) {
+            int before = sealed.cardinality();
             sealed.or(other.sealed);
+            if (sealed.cardinality() != before) mutationVersion++;
         }
     }
 
@@ -180,10 +182,33 @@ public final class Maze {
     public void copyKnownFrom(Maze other) {
         if (other != null && other.size == size) {
             other.knownWalls.stream().forEach(idx -> {
-                knownWalls.set(idx);
-                walls[idx] = true;
+                if (!knownWalls.get(idx)) {
+                    knownWalls.set(idx);
+                    walls[idx] = true;
+                    mutationVersion++;
+                }
             });
         }
+    }
+
+    /** Forces every base wall of {@code other} closed in this maze. */
+    public void copyBaseWallsFrom(Maze other) {
+        if (other != null && other.size == size) {
+            for (int i = 0; i < walls.length; i++) {
+                if (other.walls[i] && !walls[i]) {
+                    walls[i] = true;
+                    mutationVersion++;
+                }
+            }
+        }
+    }
+
+    public boolean isBaseWall(Point3 p) {
+        return p != null && inBounds(p.x(), p.y(), p.z()) && walls[p.toIndex(size)];
+    }
+
+    public boolean isSealed(Point3 p) {
+        return p != null && inBounds(p.x(), p.y(), p.z()) && sealed.get(p.toIndex(size));
     }
 
     public int knownWallCount() {

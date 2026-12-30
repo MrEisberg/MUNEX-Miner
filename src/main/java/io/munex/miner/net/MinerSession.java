@@ -516,6 +516,11 @@ public final class MinerSession {
                         requestStateSync();
                     }
                 }
+                // ack growthcount is the OLD row value; new_growthcount is
+                // the grown maze's. Frozen-maze key binds growthcount, so
+                // lagging here desyncs every epoch derivation.
+                if (st.has("new_growthcount")) growthCount = st.path("new_growthcount").asLong(growthCount);
+                if (msg.has("new_growthcount")) growthCount = msg.path("new_growthcount").asLong(growthCount);
                 applyMutFields(msg);
                 AnsiLog.ok("goal reached!  goals=%d  new size=%d³  gc=%d  spawn=%s  goal=%s",
                         goalsReached, size, growthCount, current, goal);
@@ -822,6 +827,12 @@ public final class MinerSession {
             frozenKey = key;
             planner.invalidatePlan();
         }
+        // Conservative intersection: never trust a frozen-maze opening of
+        // a base wall. Epoch state can go stale across ghost shrink /
+        // restart (seed+size change without a catch), and a wrong opening
+        // costs a wall hit + ghost steps; a missed opening (2% of walls)
+        // only costs a slightly longer path. Closures still apply.
+        frozenMaze.copyBaseWallsFrom(maze);
         frozenMaze.copySealedFrom(maze);
         // Learned walls must overlay the frozen maze too, or the planner
         // routes into the same closure repeatedly within an epoch.
