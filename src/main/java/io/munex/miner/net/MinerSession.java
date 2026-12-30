@@ -100,6 +100,7 @@ public final class MinerSession {
     private Maze frozenMaze;
     private String frozenKey;
     private long knownWallsEpoch = -1;
+    private String untrustedFrozenKey;
 
     // Stats
     private int accepted;
@@ -600,6 +601,9 @@ public final class MinerSession {
         attempts++;
         pacer.noteWallHit();
         if (maze != null && pendingPos != null) {
+            if (maze.isBaseWall(pendingPos) && frozenKey != null) {
+                untrustedFrozenKey = frozenKey;
+            }
             maze.markWall(pendingPos);
             if (mutState != null) knownWallsEpoch = mutState.epoch();
             planner.invalidatePlan();
@@ -827,12 +831,16 @@ public final class MinerSession {
             frozenKey = key;
             planner.invalidatePlan();
         }
-        // Conservative intersection: never trust a frozen-maze opening of
-        // a base wall. Epoch state can go stale across ghost shrink /
-        // restart (seed+size change without a catch), and a wrong opening
-        // costs a wall hit + ghost steps; a missed opening (2% of walls)
-        // only costs a slightly longer path. Closures still apply.
-        frozenMaze.copyBaseWallsFrom(maze);
+        // Trust frozen openings only until one proves wrong: epoch state
+        // can go stale across ghost shrink / restart (seed+size change
+        // without a catch). A wall hit on a frozen-open base wall marks
+        // this epoch untrusted; from then on intersect with base walls
+        // (closures still apply, openings sacrificed). Pure intersection
+        // from the start can disconnect the maze when an opening was the
+        // only path, so it is the fallback, not the default.
+        if (key.equals(untrustedFrozenKey)) {
+            frozenMaze.copyBaseWallsFrom(maze);
+        }
         frozenMaze.copySealedFrom(maze);
         // Learned walls must overlay the frozen maze too, or the planner
         // routes into the same closure repeatedly within an epoch.
